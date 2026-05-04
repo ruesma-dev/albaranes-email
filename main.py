@@ -10,8 +10,7 @@ from config.settings import Settings
 from infrastructure.document.pdf_page_splitter import PdfPageSplitter
 from infrastructure.graph.mail_client import GraphMailClient
 from infrastructure.graph.token_provider import GraphTokenProvider
-from infrastructure.http.service2_http_client import Service2HttpClient
-from infrastructure.http.service3_http_client import Service3HttpClient
+from infrastructure.http.orchestrator_client import HttpOrchestratorClient
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +19,7 @@ def main() -> int:
     settings = Settings()
     configure_logging(Path(settings.log_dir), settings.log_level)
 
-    logger.info("Arranque email-albaranes-ingestor")
+    logger.info("Arranque email-albaranes-ingestor (modo orquestador sv7)")
     logger.info(
         "mailbox=%s poll=%ss source_folder=%s",
         settings.mailbox_address,
@@ -28,12 +27,15 @@ def main() -> int:
         settings.source_folder,
     )
     logger.info(
-        "timeouts graph=%ss service2=%ss service3=%ss",
+        "timeouts graph=%ss sv7=%ss",
         settings.graph_timeout_s,
-        settings.service2_timeout_s,
-        settings.service3_timeout_s,
+        settings.sv7_timeout_s,
     )
+    logger.info("orchestrator=%s%s", settings.sv7_base_url, settings.sv7_path_email_received)
 
+    # ----------------------------------------------------------- #
+    # Microsoft Graph (lectura del buzón).
+    # ----------------------------------------------------------- #
     token_provider = GraphTokenProvider(
         settings.graph_key,
         timeout_s=settings.graph_timeout_s,
@@ -42,21 +44,20 @@ def main() -> int:
         token_provider=token_provider,
         timeout_s=settings.graph_timeout_s,
     )
-    extractor = Service2HttpClient(
-        base_url=settings.service2_base_url,
-        path=settings.service2_extract_path,
-        timeout_s=settings.service2_timeout_s,
-    )
-    persistence = Service3HttpClient(
-        base_url=settings.service3_base_url,
-        path=settings.service3_persist_path,
-        timeout_s=settings.service3_timeout_s,
+
+    # ----------------------------------------------------------- #
+    # Orquestador (sv7) — ÚNICO downstream que conoce sv1.
+    # Reemplaza los antiguos Service2HttpClient + Service3HttpClient.
+    # ----------------------------------------------------------- #
+    orchestrator = HttpOrchestratorClient(
+        base_url=settings.sv7_base_url,
+        path_email_received=settings.sv7_path_email_received,
+        timeout_s=settings.sv7_timeout_s,
     )
 
     PollingPipeline(
         mailbox=mailbox,
-        extractor=extractor,
-        persistence=persistence,
+        orchestrator=orchestrator,
         pdf_splitter=PdfPageSplitter(),
     ).run_forever(settings)
 

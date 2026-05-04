@@ -1,294 +1,393 @@
 # application/pipelines/polling_pipeline.py
+"""Loop de polling. sv1 detecta correos nuevos y delega TODO el
+procesamiento al orquestador (sv7). sv1 ya no llama a sv2 ni a sv3.
+
+Flujo (run_once):
+  1. Lista mensajes no leídos con adjuntos del SOURCE_FOLDER vía Graph.
+  2. Para cada mensaje:
+     a. Lista adjuntos.
+     b. Filtra adjuntos no-inline tipo file (descarta inline e items).
+     c. Para cada adjunto válido:
+        i.   Descarga sus bytes vía Graph.
+        ii.  Si es PDF, lo divide por páginas (cada página es un evento
+             independiente para sv7 — la idempotencia evita procesar dos
+             veces lo mismo).
+        iii. Calcula sha256 del adjunto y de cada página.
+        iv.  POST sv7 /v1/events/email-received con multipart (meta + file).
+     d. Mueve el email a:
+        - 'Procesados' si TODAS las páginas devolvieron 202 (accepted=true,
+          incluso si duplicate=true).
+        - 'Errores' si alguna falló o no había adjuntos válidos.
+
+Notas:
+  - La idempotencia la garantiza sv7 (correlation_key UNIQUE):
+    `email:{message_id}:{page_sha256}`. Si sv1 reenvía el mismo evento,
+    sv7 devuelve duplicate=true sin reabrir el workflow.
+  - sv7 responde 202 inmediatamente y procesa en BackgroundTask.
+  - El loop es síncrono (bloqueante) — un error en una página no impide
+    procesar el siguiente adjunto/email; solo afecta al move final.
+"""
 from __future__ import annotations
 
 import hashlib
 import logging
 import time
-from dataclasses import dataclass
-from typing import Any, Dict, List, Tuple
+from datetime import datetime, timezone
 
-import httpx
-
-from config.settings import Settings
 from domain.models.email_models import EmailAttachment, EmailMessage
-from domain.ports.extraction_client import ExtractionClient
 from domain.ports.mailbox_client import MailboxClient
-from domain.ports.persistence_client import PersistenceClient
-from infrastructure.document.pdf_page_splitter import PdfPageSplitter, PreparedDocument
-from infrastructure.graph.token_provider import GraphTokenTransientError
+from domain.ports.orchestrator_port import OrchestratorClient, OrchestratorError
+from infrastructure.document.pdf_page_splitter import (
+    PdfPageSplitter,
+    PreparedDocument,
+)
 
 logger = logging.getLogger(__name__)
 
-SUPPORTED_EXTS = {".pdf", ".jpg", ".jpeg", ".png", ".webp"}
+
+# Tipos de adjunto que vienen en Graph y NO son archivos reales que
+# queramos procesar (referencias a otros items, mensajes embebidos…).
+_NON_FILE_ODATA_TYPES = frozenset({
+    "#microsoft.graph.itemAttachment",
+    "#microsoft.graph.referenceAttachment",
+})
 
 
-@dataclass(frozen=True)
 class PollingPipeline:
-    mailbox: MailboxClient
-    extractor: ExtractionClient
-    persistence: PersistenceClient
-    pdf_splitter: PdfPageSplitter
+    """Pipeline principal del sv1.
 
-    def run_forever(self, settings: Settings) -> None:
-        processed_id, errors_id = self._bootstrap_with_retry(settings)
+    Firma del constructor IGUAL que la versión anterior — solo se
+    sustituyen `extractor` y `persistence` por `orchestrator`. Así
+    `main.py` solo tiene que cambiar el cableado, no la forma de
+    construir el pipeline.
+    """
+
+    def __init__(
+        self,
+        *,
+        mailbox: MailboxClient,
+        orchestrator: OrchestratorClient,
+        pdf_splitter: PdfPageSplitter,
+    ) -> None:
+        self._mailbox = mailbox
+        self._orchestrator = orchestrator
+        self._splitter = pdf_splitter
+
+    # ----------------------------------------------------------- #
+    # Bucle infinito (lo invoca main.py).
+    # ----------------------------------------------------------- #
+    def run_forever(self, settings) -> None:
+        """Polling con sleep entre iteraciones. Se rompe solo con
+        SIGINT/SIGTERM (uvicorn no aplica aquí: sv1 no es API)."""
+        # Pre-checks: el folder fuente debe ser accesible y los
+        # destinos de Procesados/Errores deben existir (los crea si
+        # no existen). Hacerlo al arranque evita errores tardíos.
+        self._mailbox.assert_folder_accessible(
+            settings.mailbox_address,
+            settings.source_folder,
+        )
+        processed_folder_id = self._mailbox.ensure_folder(
+            settings.mailbox_address,
+            settings.folder_procesados,
+        )
+        errors_folder_id = self._mailbox.ensure_folder(
+            settings.mailbox_address,
+            settings.folder_errores,
+        )
+
+        logger.info(
+            "Pre-checks OK. procesados_id=%s errores_id=%s",
+            processed_folder_id,
+            errors_folder_id,
+        )
+
+        max_attachment_bytes = settings.max_attachment_mb * 1024 * 1024
+
         while True:
             try:
-                self._run_once(settings, processed_id, errors_id)
-            except (httpx.HTTPError, GraphTokenTransientError) as exc:
-                logger.warning(
-                    "Fallo transitorio de red/Graph (se continuará): %s",
-                    exc,
+                self.run_once(
+                    mailbox=settings.mailbox_address,
+                    source_folder=settings.source_folder,
+                    processed_folder_id=processed_folder_id,
+                    errors_folder_id=errors_folder_id,
+                    top=settings.max_emails,
+                    max_attachment_bytes=max_attachment_bytes,
                 )
             except Exception:
-                logger.exception("Fallo en ciclo (se continuará).")
+                # Cualquier excepción no controlada: log y seguimos.
+                # El sistema debe ser resiliente a errores transitorios
+                # de Graph o del orquestador.
+                logger.exception("error en run_once, continuando…")
+
             time.sleep(settings.poll_interval_s)
 
-    def _bootstrap_with_retry(self, settings: Settings) -> Tuple[str, str]:
-        mailbox = settings.mailbox_address
-        sleep_s = min(15, max(3, settings.poll_interval_s // 4))
-        while True:
+    # ----------------------------------------------------------- #
+    # Una iteración del polling (testeable, sin sleep).
+    # ----------------------------------------------------------- #
+    def run_once(
+        self,
+        *,
+        mailbox: str,
+        source_folder: str,
+        processed_folder_id: str,
+        errors_folder_id: str,
+        top: int,
+        max_attachment_bytes: int,
+    ) -> None:
+        messages = self._mailbox.list_unread_with_attachments(
+            mailbox=mailbox,
+            folder=source_folder,
+            top=top,
+        )
+        if not messages:
+            logger.debug("sin mensajes nuevos")
+            return
+
+        logger.info("polling: %d mensaje(s) con adjuntos", len(messages))
+        for msg in messages:
             try:
-                self.mailbox.assert_folder_accessible(
-                    mailbox,
-                    settings.source_folder,
+                self._process_message(
+                    msg=msg,
+                    mailbox=mailbox,
+                    processed_folder_id=processed_folder_id,
+                    errors_folder_id=errors_folder_id,
+                    max_attachment_bytes=max_attachment_bytes,
                 )
-                processed_id = self.mailbox.ensure_folder(
-                    mailbox,
-                    settings.folder_procesados,
-                )
-                errors_id = self.mailbox.ensure_folder(
-                    mailbox,
-                    settings.folder_errores,
-                )
-                logger.info(
-                    "Folders OK. processed_id=%s errors_id=%s",
-                    processed_id,
-                    errors_id,
-                )
-                return processed_id, errors_id
-            except (httpx.HTTPError, GraphTokenTransientError) as exc:
-                logger.warning(
-                    "Bootstrap Graph falló (transitorio). Reintentando: %s",
-                    exc,
-                )
-                time.sleep(sleep_s)
             except Exception:
+                # Salvavidas por mensaje: si uno falla, los demás siguen.
                 logger.exception(
-                    "Bootstrap Graph falló (no recuperable). Abortando."
+                    "msg=%s error inesperado, intentando mover a Errores",
+                    msg.id,
                 )
-                raise
+                self._safe_move(
+                    mailbox=mailbox,
+                    message_id=msg.id,
+                    target_folder_id=errors_folder_id,
+                )
 
-    @staticmethod
-    def _is_supported_filename(filename: str) -> bool:
-        lower = filename.lower().strip()
-        return any(lower.endswith(ext) for ext in SUPPORTED_EXTS)
+    # ----------------------------------------------------------- #
+    # Procesamiento de un mensaje individual.
+    # ----------------------------------------------------------- #
+    def _process_message(
+        self,
+        *,
+        msg: EmailMessage,
+        mailbox: str,
+        processed_folder_id: str,
+        errors_folder_id: str,
+        max_attachment_bytes: int,
+    ) -> None:
+        logger.info(
+            "msg=%s subject=%r sender=%s received=%s",
+            msg.id,
+            msg.subject,
+            msg.sender,
+            msg.received_datetime,
+        )
 
-    @staticmethod
-    def _is_file_attachment(attachment: EmailAttachment) -> bool:
-        if not attachment.odata_type:
-            return True
-        return "fileAttachment" in attachment.odata_type
+        attachments = self._mailbox.list_attachments(
+            mailbox=mailbox,
+            message_id=msg.id,
+        )
+        eligible = [a for a in attachments if self._is_eligible(a, max_attachment_bytes)]
 
-    @staticmethod
-    def _build_context(
-        message: EmailMessage,
+        if not eligible:
+            logger.warning(
+                "msg=%s sin adjuntos elegibles (total=%d) → Errores",
+                msg.id,
+                len(attachments),
+            )
+            self._safe_move(
+                mailbox=mailbox,
+                message_id=msg.id,
+                target_folder_id=errors_folder_id,
+            )
+            return
+
+        all_ok = True
+        for att in eligible:
+            ok = self._process_attachment(
+                msg=msg,
+                attachment=att,
+                mailbox=mailbox,
+            )
+            all_ok = all_ok and ok
+
+        target = processed_folder_id if all_ok else errors_folder_id
+        target_label = "Procesados" if all_ok else "Errores"
+        self._safe_move(
+            mailbox=mailbox,
+            message_id=msg.id,
+            target_folder_id=target,
+        )
+        logger.info("msg=%s movido a %s", msg.id, target_label)
+
+    def _process_attachment(
+        self,
+        *,
+        msg: EmailMessage,
         attachment: EmailAttachment,
-        original_file_bytes: bytes,
-        prepared_document: PreparedDocument,
-    ) -> Dict[str, Any]:
-        attachment_sha256 = hashlib.sha256(original_file_bytes).hexdigest()
-        document_sha256 = hashlib.sha256(prepared_document.file_bytes).hexdigest()
-        return {
-            "email": {
-                "id": message.id,
-                "subject": message.subject,
-                "sender": message.sender,
-                "receivedDateTime": message.received_datetime,
-            },
-            "attachment": {
-                "id": attachment.id,
-                "name": attachment.name,
-                "contentType": attachment.content_type,
-                "size": attachment.size,
-                "sha256": attachment_sha256,
-                "page_number": prepared_document.page_number,
-                "page_count": prepared_document.page_count,
-                "was_split": prepared_document.was_split,
-            },
-            "document": {
-                "filename": prepared_document.filename,
-                "mime_type": prepared_document.mime_type,
-                "sha256": document_sha256,
-                "page_number": prepared_document.page_number,
-                "page_count": prepared_document.page_count,
-                "was_split": prepared_document.was_split,
-                "source_attachment_filename": attachment.name,
-                "source_attachment_mime_type": attachment.content_type,
-                "source_attachment_sha256": attachment_sha256,
-            },
+        mailbox: str,
+    ) -> bool:
+        """Devuelve True si TODAS las páginas se enviaron a sv7 con éxito."""
+        logger.info(
+            "msg=%s att=%s name=%r type=%s size=%dB",
+            msg.id,
+            attachment.id,
+            attachment.name,
+            attachment.content_type,
+            attachment.size,
+        )
+
+        try:
+            file_bytes = self._mailbox.download_attachment_value(
+                mailbox=mailbox,
+                message_id=msg.id,
+                attachment_id=attachment.id,
+            )
+        except Exception as exc:
+            logger.error(
+                "msg=%s att=%s error descarga Graph: %s",
+                msg.id,
+                attachment.id,
+                exc,
+            )
+            return False
+
+        attachment_sha256 = hashlib.sha256(file_bytes).hexdigest()
+
+        # Splitting de PDF: si el adjunto es PDF multi-página, devuelve
+        # una página por elemento; si es 1 página o no es PDF, una sola
+        # PreparedDocument con was_split=False.
+        try:
+            prepared_pages = self._splitter.split(
+                filename=attachment.name,
+                mime_type=attachment.content_type,
+                file_bytes=file_bytes,
+            )
+        except Exception as exc:
+            logger.error(
+                "msg=%s att=%s error splitting PDF: %s",
+                msg.id,
+                attachment.id,
+                exc,
+            )
+            return False
+
+        all_pages_ok = True
+        for prepared in prepared_pages:
+            page_ok = self._submit_page_to_orchestrator(
+                msg=msg,
+                attachment=attachment,
+                attachment_sha256=attachment_sha256,
+                prepared=prepared,
+            )
+            all_pages_ok = all_pages_ok and page_ok
+
+        return all_pages_ok
+
+    def _submit_page_to_orchestrator(
+        self,
+        *,
+        msg: EmailMessage,
+        attachment: EmailAttachment,
+        attachment_sha256: str,
+        prepared: PreparedDocument,
+    ) -> bool:
+        page_sha256 = hashlib.sha256(prepared.file_bytes).hexdigest()
+
+        meta = {
+            "email_message_id": msg.id,
+            "email_received_at_utc": _to_iso_utc(msg.received_datetime),
+            "from_address": msg.sender or "",
+            "subject": msg.subject or "",
+            "attachment_filename": prepared.filename,
+            "attachment_sha256": attachment_sha256,
+            "attachment_content_type": prepared.mime_type,
+            "attachment_size_bytes": len(prepared.file_bytes),
+            "page_number": prepared.page_number,
+            "total_pages": prepared.page_count,
+            "page_sha256": page_sha256,
         }
 
-    def _run_once(
-        self,
-        settings: Settings,
-        processed_id: str,
-        errors_id: str,
-    ) -> None:
-        mailbox = settings.mailbox_address
-        messages = self.mailbox.list_unread_with_attachments(
-            mailbox=mailbox,
-            folder=settings.source_folder,
-            top=settings.max_emails,
-        )
-        logger.info("Ciclo: emails candidatos=%s", len(messages))
+        try:
+            ack = self._orchestrator.submit_email_received(
+                meta=meta,
+                file_bytes=prepared.file_bytes,
+                filename=prepared.filename,
+                content_type=prepared.mime_type,
+            )
+        except OrchestratorError as exc:
+            logger.error(
+                "msg=%s page=%d/%d ERROR sv7: %s",
+                msg.id,
+                prepared.page_number,
+                prepared.page_count,
+                exc,
+            )
+            return False
 
-        for message in messages:
-            ok_email = True
-            list_attachments_failed = False
-            logger.info(
-                "Email id=%s subject=%s",
-                message.id,
-                message.subject,
+        logger.info(
+            "msg=%s page=%d/%d → sv7 wf=%s duplicate=%s msg=%r",
+            msg.id,
+            prepared.page_number,
+            prepared.page_count,
+            ack.workflow_id or "?",
+            ack.duplicate,
+            ack.message,
+        )
+        return ack.accepted
+
+    # ----------------------------------------------------------- #
+    # Helpers.
+    # ----------------------------------------------------------- #
+    @staticmethod
+    def _is_eligible(att: EmailAttachment, max_bytes: int) -> bool:
+        """Filtra adjuntos válidos: no inline, no item/reference, y
+        bajo el límite de tamaño configurado."""
+        if att.is_inline:
+            return False
+        if att.odata_type and att.odata_type in _NON_FILE_ODATA_TYPES:
+            return False
+        if max_bytes > 0 and att.size > max_bytes:
+            logger.warning(
+                "att=%s name=%r tamaño %dB excede límite %dB → descartado",
+                att.id,
+                att.name,
+                att.size,
+                max_bytes,
+            )
+            return False
+        return True
+
+    def _safe_move(
+        self,
+        *,
+        mailbox: str,
+        message_id: str,
+        target_folder_id: str,
+    ) -> None:
+        """Mueve un email tolerando errores (los loguea pero no relanza)."""
+        try:
+            self._mailbox.move_message(
+                mailbox=mailbox,
+                message_id=message_id,
+                destination_folder_id=target_folder_id,
+            )
+        except Exception:
+            logger.exception(
+                "msg=%s no se pudo mover al folder destino %s",
+                message_id,
+                target_folder_id,
             )
 
-            try:
-                attachments = self.mailbox.list_attachments(mailbox, message.id)
-            except Exception as exc:
-                logger.exception(
-                    "No se pudieron listar adjuntos. id=%s err=%s",
-                    message.id,
-                    exc,
-                )
-                attachments = []
-                ok_email = False
-                list_attachments_failed = True
 
-            relevant: List[EmailAttachment] = []
-            for attachment in attachments:
-                if attachment.is_inline:
-                    continue
-                if not self._is_file_attachment(attachment):
-                    continue
-                if not self._is_supported_filename(attachment.name):
-                    continue
-
-                size_mb = attachment.size / (1024 * 1024)
-                if size_mb > settings.max_attachment_mb:
-                    logger.warning(
-                        "Adjunto demasiado grande, email irá a errores. %s "
-                        "(%.2f MB)",
-                        attachment.name,
-                        size_mb,
-                    )
-                    ok_email = False
-                    continue
-
-                relevant.append(attachment)
-
-            if not relevant and ok_email:
-                logger.warning(
-                    "Email sin adjuntos relevantes. id=%s",
-                    message.id,
-                )
-                ok_email = False
-
-            for attachment in relevant:
-                if not ok_email:
-                    break
-
-                try:
-                    attachment_bytes = self.mailbox.download_attachment_value(
-                        mailbox,
-                        message.id,
-                        attachment.id,
-                    )
-                    prepared_documents = self.pdf_splitter.split(
-                        filename=attachment.name,
-                        mime_type=attachment.content_type,
-                        file_bytes=attachment_bytes,
-                    )
-                    logger.info(
-                        "Adjunto preparado. file=%s documentos=%s",
-                        attachment.name,
-                        len(prepared_documents),
-                    )
-
-                    for prepared in prepared_documents:
-                        context = self._build_context(
-                            message,
-                            attachment,
-                            attachment_bytes,
-                            prepared,
-                        )
-                        logger.info(
-                            "Procesando documento lógico. file=%s page=%s/%s split=%s",
-                            prepared.filename,
-                            prepared.page_number,
-                            prepared.page_count,
-                            prepared.was_split,
-                        )
-
-                        envelope = self.extractor.extract(
-                            filename=prepared.filename,
-                            mime_type=prepared.mime_type,
-                            file_bytes=prepared.file_bytes,
-                        )
-
-                        result = self.persistence.persist(
-                            filename=prepared.filename,
-                            mime_type=prepared.mime_type,
-                            file_bytes=prepared.file_bytes,
-                            extraction_envelope=envelope,
-                            context=context,
-                        )
-                        if not bool(result.get("ok")):
-                            raise RuntimeError(
-                                f"Servicio3 devolvió ok=false: {result}"
-                            )
-
-                        logger.info(
-                            "Documento lógico OK -> persistido. file=%s | page=%s/%s | document_id=%s",
-                            prepared.filename,
-                            prepared.page_number,
-                            prepared.page_count,
-                            result.get("document_id"),
-                        )
-                except Exception as exc:
-                    ok_email = False
-                    logger.exception(
-                        "Fallo adjunto. email=%s att=%s err=%s",
-                        message.id,
-                        attachment.name,
-                        exc,
-                    )
-
-            try:
-                if ok_email:
-                    self.mailbox.move_message(
-                        mailbox,
-                        message.id,
-                        processed_id,
-                    )
-                    logger.info(
-                        "Email movido a PROCESADOS. id=%s",
-                        message.id,
-                    )
-                else:
-                    self.mailbox.move_message(
-                        mailbox,
-                        message.id,
-                        errors_id,
-                    )
-                    if list_attachments_failed:
-                        logger.info(
-                            "Email movido a ERRORES "
-                            "(fallo listando adjuntos). id=%s",
-                            message.id,
-                        )
-                    else:
-                        logger.info(
-                            "Email movido a ERRORES. id=%s",
-                            message.id,
-                        )
-            except Exception:
-                logger.exception("No se pudo mover email. id=%s", message.id)
+def _to_iso_utc(value) -> str:
+    """Normaliza un timestamp ISO (string o datetime) a ISO-8601 UTC con Z."""
+    if value is None:
+        return ""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return str(value)
