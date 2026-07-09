@@ -67,6 +67,17 @@ class Settings(BaseSettings):
     http_timeout_s: int = Field(60, alias="HTTP_TIMEOUT_S")
 
     # --------------------------------------------------------------- #
+    # NUEVO — PostgreSQL (intake por colas).
+    # sv1 crea la fila idempotente en ``workflow_runs`` (dedup por
+    # correlation_key) antes de subir el PDF a blob y encolar q-extraccion.
+    # --------------------------------------------------------------- #
+    pg_host: str = Field("localhost", alias="PG_HOST")
+    pg_port: int = Field(5432, alias="PG_PORT")
+    pg_db: str = Field("albaranes", alias="PG_DB")
+    pg_user: str = Field("postgres", alias="PG_USER")
+    pg_password: str = Field(..., alias="PG_PASSWORD")
+
+    # --------------------------------------------------------------- #
     # NUEVO — Orquestador (sv7).
     # Cuando el polling_pipeline esté reescrito, sv1 sólo conocerá sv7
     # y le hará un POST /v1/events/email-received por cada página de
@@ -89,6 +100,18 @@ class Settings(BaseSettings):
     log_level: str = Field("INFO", alias="LOG_LEVEL")
     log_dir: str = Field("logs", alias="LOG_DIR")
     service_version: str = Field("1.0.0", alias="SERVICE_VERSION")
+
+    @property
+    def database_url(self) -> str:
+        from urllib.parse import quote_plus
+
+        user = quote_plus(self.pg_user)
+        password = quote_plus(self.pg_password)
+        database = quote_plus(self.pg_db)
+        return (
+            f"postgresql+psycopg://{user}:{password}"
+            f"@{self.pg_host}:{self.pg_port}/{database}"
+        )
 
     model_config = SettingsConfigDict(
         env_file=_ENV_FILE,

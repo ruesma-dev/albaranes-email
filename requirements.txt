@@ -4,5 +4,6 @@
 #   docker: lo instala el Dockerfile desde el contexto de build
 pydantic>=2.7
 pydantic-settings>=2.2
+python-dotenv>=1.0
 httpx>=0.27
 pypdf>=4.2
