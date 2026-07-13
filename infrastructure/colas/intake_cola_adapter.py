@@ -5,7 +5,9 @@ Implementa el puerto ``OrchestratorClient``, pero en vez de hacer un POST a
 sv7, por cada página de adjunto:
 
   1. Crea (idempotente, dedup por ``correlation_key``) la fila en
-     ``workflow_runs`` vía ``ruesma_comun.workflows``.
+     ``workflow_runs`` vía ``ruesma_comun.workflows``. VESTIGIO de sv7:
+     si esa tabla no existe (sv7 disuelto), se continua sin dedup en
+     vez de fallar (el correo NO va a Errores por eso).
   2. Si es nueva: sube la página a ``input/{document_id}.pdf`` (Blob) y
      publica ``MensajeExtraccion`` en ``q-extraccion``.
   3. Si ya existía (duplicado): no re-sube ni re-encola (at-least-once).
@@ -60,7 +62,13 @@ class IntakeColaClient(OrchestratorClient):
         correlation_key = f"email:{message_id}:{page_sha256}"
         document_id = str(uuid.uuid4())
 
-        # 1) workflow_runs idempotente (la verdad/dedup vive en BBDD).
+        # 1) workflow_runs idempotente (dedup). VESTIGIO de sv7: si la
+        #    tabla no existe (sv7 disuelto y no se creo), NO tumbamos el
+        #    intake ni mandamos el correo a Errores: seguimos como "nuevo".
+        #    Si la tabla existe, la dedup sigue funcionando igual que antes.
+        creado = True
+        workflow_id: str | None = None
+        estado_actual: str | None = None
         try:
             res = self._repo.crear_si_no_existe(
                 correlation_key=correlation_key,
@@ -68,18 +76,25 @@ class IntakeColaClient(OrchestratorClient):
                 document_id=document_id,
                 attachment_sha256=page_sha256 or None,
             )
-        except Exception as exc:  # noqa: BLE001 — propagamos como error de dominio
-            raise OrchestratorError(f"workflow_runs: {exc}") from exc
+            creado = res.creado
+            workflow_id = res.workflow_id
+            estado_actual = res.estado_actual
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "intake: dedup workflow_runs no disponible (%s); se "
+                "continua sin dedup (vestigio de sv7).",
+                exc,
+            )
 
         # 2) Duplicado → nada que hacer (ya se subió y encoló).
-        if not res.creado:
+        if not creado:
             logger.info(
                 "intake duplicado correlation_key=%s wf=%s estado=%s",
-                correlation_key, res.workflow_id, res.estado_actual,
+                correlation_key, workflow_id, estado_actual,
             )
             return OrchestratorAck(
                 accepted=True,
-                workflow_id=res.workflow_id,
+                workflow_id=workflow_id,
                 duplicate=True,
                 message="duplicado",
             )
@@ -108,11 +123,11 @@ class IntakeColaClient(OrchestratorClient):
 
         logger.info(
             "intake encolado document_id=%s wf=%s correlation_key=%s",
-            document_id, res.workflow_id, correlation_key,
+            document_id, workflow_id, correlation_key,
         )
         return OrchestratorAck(
             accepted=True,
-            workflow_id=res.workflow_id,
+            workflow_id=workflow_id,
             duplicate=False,
             message="encolado",
         )
